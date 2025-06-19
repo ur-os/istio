@@ -1116,6 +1116,411 @@ func podWithEnv(envCount int) *corev1.Pod {
 	}
 }
 
+func FuzzInjectionWebhook(f *testing.F) {
+	sidecarTemplate, valuesConfig, meshConfig := readInjectionSettings(f, "default")
+	env := &model.Environment{}
+	env.SetPushContext(&model.PushContext{
+		ProxyConfigs: &model.ProxyConfigs{},
+	})
+	webhook := &Webhook{
+		Config:       sidecarTemplate,
+		meshConfig:   meshConfig,
+		env:          env,
+		valuesConfig: valuesConfig,
+		revision:     "default",
+	}
+
+	// Seed with data from existing test cases - now with useNilNamespaces and useCorruptedTemplate
+	helloYAML := []byte(`apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hello
+spec:
+  replicas: 7
+  selector:
+    matchLabels:
+      app: hello
+      tier: backend
+      track: stable
+  template:
+    metadata:
+      labels:
+        app: hello
+        tier: backend
+        track: stable
+    spec:
+      containers:
+        - name: hello
+          image: "fake.docker.io/google-samples/hello-go-gke:1.0"
+          ports:
+            - name: http
+              containerPort: 80`)
+	f.Add(helloYAML, false, false)
+	f.Add(helloYAML, false, true)
+	f.Add(helloYAML, true, false)
+	f.Add(helloYAML, true, true)
+
+	gatewayYAML := []byte(`apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: istio-ingressgateway
+spec:
+  selector:
+    matchLabels:
+      istio: ingressgateway
+  template:
+    metadata:
+      labels:
+        istio: ingressgateway
+      annotations:
+        inject.istio.io/templates: gateway
+    spec:
+      # Ensure we can have istio-proxy as the only container. This isn't particularly useful as a sidecar
+      # but will be used when we have a dedicated template to run a pod as a Gateway
+      containers:
+      - name: istio-proxy
+        image: auto
+        imagePullPolicy: IfNotPresent`)
+	f.Add(gatewayYAML, false, false)
+	f.Add(gatewayYAML, false, true)
+	f.Add(gatewayYAML, true, false)
+	f.Add(gatewayYAML, true, true)
+
+	cronjobYAML := []byte(`apiVersion: batch/v2alpha1
+kind: CronJob
+metadata:
+  name: hellocron
+spec:
+  schedule: "*/1 * * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          containers:
+          - name: hello
+            image: busybox
+            args:
+            - /bin/sh
+            - -c
+            - date; echo Hello from the Kubernetes cluster
+          restartPolicy: OnFailure`)
+	f.Add(cronjobYAML, false, false)
+	f.Add(cronjobYAML, false, true)
+	f.Add(cronjobYAML, true, false)
+	f.Add(cronjobYAML, true, true)
+
+	// Seeds for Path B (direct JSON input) to test robustness against malformed/unexpected JSON
+	badSpecJSON := []byte(`{"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "test-bad-spec"}, "spec": {"containers": "not-an-array"}}`)
+	f.Add(badSpecJSON, false, false)
+	f.Add(badSpecJSON, false, true)
+	f.Add(badSpecJSON, true, false)
+	f.Add(badSpecJSON, true, true)
+	missingSpecJSON := []byte(`{"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "test-missing-spec"}}`)
+	f.Add(missingSpecJSON, false, false)
+	f.Add(missingSpecJSON, false, true)
+	f.Add(missingSpecJSON, true, false)
+	f.Add(missingSpecJSON, true, true)
+	notK8sJSON := []byte(`{"foo": "bar", "baz": [1, 2, 3]}`)
+	f.Add(notK8sJSON, false, false)
+	f.Add(notK8sJSON, false, true)
+	f.Add(notK8sJSON, true, false)
+	f.Add(notK8sJSON, true, true)
+	emptyJSON := []byte(`{}`)
+	f.Add(emptyJSON, false, false)
+	f.Add(emptyJSON, false, true)
+	f.Add(emptyJSON, true, false)
+	f.Add(emptyJSON, true, true)
+	arrayJSON := []byte(`[{"foo": "bar"}]`)
+	f.Add(arrayJSON, false, false)
+	f.Add(arrayJSON, false, true)
+	f.Add(arrayJSON, true, false)
+	f.Add(arrayJSON, true, true)
+
+	// Seeds for specific skip conditions in injectRequired
+	ignoredNsPodYAML := []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: ignored-ns-pod\n  namespace: kube-system\nspec:\n  containers:\n  - name: app\n    image: dummy")
+	f.Add(ignoredNsPodYAML, false, false)
+	f.Add(ignoredNsPodYAML, false, true)
+	f.Add(ignoredNsPodYAML, true, false)
+	f.Add(ignoredNsPodYAML, true, true)
+	noInjectAnnotPodYAML := []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: no-inject-annot-pod\n  namespace: default\n  annotations:\n    sidecar.istio.io/inject: \"false\"\nspec:\n  containers:\n  - name: app\n    image: dummy")
+	f.Add(noInjectAnnotPodYAML, false, false)
+	f.Add(noInjectAnnotPodYAML, false, true)
+	f.Add(noInjectAnnotPodYAML, true, false)
+	f.Add(noInjectAnnotPodYAML, true, true)
+	hostNetworkPodYAML := []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: host-network-pod\n  namespace: default\nspec:\n  hostNetwork: true\n  containers:\n  - name: app\n    image: dummy")
+	f.Add(hostNetworkPodYAML, false, false)
+	f.Add(hostNetworkPodYAML, false, true)
+	f.Add(hostNetworkPodYAML, true, false)
+	f.Add(hostNetworkPodYAML, true, true)
+	noContainersPodYAML := []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: no-containers-pod\n  namespace: default\nspec:\n  containers: []")
+	f.Add(noContainersPodYAML, false, false)
+	f.Add(noContainersPodYAML, false, true)
+	f.Add(noContainersPodYAML, true, false)
+	f.Add(noContainersPodYAML, true, true)
+
+	f.Fuzz(func(t *testing.T, yamlData []byte, useNilNamespaces bool, useCorruptedTemplate bool) {
+		if len(yamlData) == 0 {
+			return
+		}
+
+		// Start with a copy of the default sidecar template config.
+		// Manual deep copy for relevant fields of inject.Config
+		currentSidecarConfig := &Config{
+			Policy:             sidecarTemplate.Policy,
+			DefaultTemplates:   make([]string, len(sidecarTemplate.DefaultTemplates)),
+			NeverInjectSelector:make([]metav1.LabelSelector, len(sidecarTemplate.NeverInjectSelector)),
+			AlwaysInjectSelector: make([]metav1.LabelSelector, len(sidecarTemplate.AlwaysInjectSelector)),
+			InjectedAnnotations:make(map[string]string),
+			RawTemplates:       make(map[string]string),
+			Aliases:            make(map[string][]string),
+			// Templates field will be populated after potentially corrupting RawTemplates
+		}
+		copy(currentSidecarConfig.DefaultTemplates, sidecarTemplate.DefaultTemplates)
+		copy(currentSidecarConfig.NeverInjectSelector, sidecarTemplate.NeverInjectSelector) // Note: elements are structs, shallow copy of elements is fine here
+		copy(currentSidecarConfig.AlwaysInjectSelector, sidecarTemplate.AlwaysInjectSelector) // Note: elements are structs, shallow copy of elements is fine here
+
+		for k, v := range sidecarTemplate.InjectedAnnotations {
+			currentSidecarConfig.InjectedAnnotations[k] = v
+		}
+		for k, v := range sidecarTemplate.RawTemplates {
+			currentSidecarConfig.RawTemplates[k] = v
+		}
+		for k, v := range sidecarTemplate.Aliases {
+			innerCopy := make([]string, len(v))
+			copy(innerCopy, v)
+			currentSidecarConfig.Aliases[k] = innerCopy
+		}
+
+		if useCorruptedTemplate {
+			// Corrupt the copy
+			if _, ok := currentSidecarConfig.RawTemplates[SidecarTemplateName]; ok {
+				currentSidecarConfig.RawTemplates[SidecarTemplateName] = `{{ .NonExistentFieldThatWillCauseError }}`
+			} else if len(currentSidecarConfig.RawTemplates) > 0 {
+				// Fallback: corrupt the first template found if "sidecar" isn't there
+				for k := range currentSidecarConfig.RawTemplates {
+					currentSidecarConfig.RawTemplates[k] = `{{ .NonExistentFieldThatWillCauseError }}`
+					break
+				}
+			} else {
+				// No templates to corrupt, add a dummy one to ensure it's corrupted
+				currentSidecarConfig.RawTemplates[SidecarTemplateName] = `{{ .NonExistentFieldThatWillCauseError }}`
+			}
+		}
+
+		var errParseTemplate error
+		currentSidecarConfig.Templates, errParseTemplate = ParseTemplates(currentSidecarConfig.RawTemplates)
+		if errParseTemplate != nil && useCorruptedTemplate {
+			// If template parsing fails due to corruption, this is an expected path.
+			// The webhook.inject call later should handle this (e.g. by erroring out).
+			// For now, we can log it or proceed, as the error will manifest in injectPod.
+			// t.Logf("Corrupted template failed to parse, as expected: %v", errParseTemplate)
+		} else if errParseTemplate != nil && !useCorruptedTemplate {
+			// This would be an unexpected error if the original template is bad.
+			t.Fatalf("Default template failed to parse: %v", errParseTemplate)
+		}
+
+
+		// Create a new webhook instance for each fuzz run to ensure isolation,
+		cleanWebhook := &Webhook{
+			Config:       currentSidecarConfig, // Use the potentially modified/corrupted config
+			meshConfig:   meshConfig, // This is mc from the outer scope
+			env:          env,
+			valuesConfig: valuesConfig,
+			revision:     "default",
+		}
+		if useNilNamespaces {
+			cleanWebhook.namespaces = nil
+		} else {
+			cleanWebhook.namespaces = &mockNamespaceClient{}
+		}
+		currentWebhook := cleanWebhook
+
+		var rawBytes []byte
+		var namespace string
+		var pathTaken string // For logging in case of panic
+
+		// Recover from panics during fuzzing execution
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("Panic recovered (%s path, useNilNamespaces: %v, useCorruptedTemplate: %v): %v\nOriginal yamlData: %s\nInput to webhook.inject() (rawBytes): %s",
+					pathTaken, useNilNamespaces, useCorruptedTemplate, r, string(yamlData), string(rawBytes))
+			}
+		}()
+
+		// Attempt to parse yamlData as a Kubernetes object first
+		k8sObj, err := FromRawToObject(yamlData)
+
+		if err == nil {
+			// Path A: Input was valid YAML/JSON parsable into a Kubernetes object kind
+			pathTaken = "Path A (YAML -> K8s Object -> Pod -> JSON)"
+
+			inputPod := objectToPod(t, k8sObj) // k8sObj is the `inputRaw` from previous logic
+			if inputPod == nil {
+				// This means FromRawToObject parsed something (e.g., a List, or non-pod controller)
+				// that didn't resolve to a Pod. This is a valid scenario for FromRawToObject/objectToPod,
+				// but not the primary path for fuzzing raw Pod JSON unmarshal errors in the webhook.
+				return
+			}
+
+			rawBytes = convertToJSON(inputPod, t)
+			namespace = inputPod.Namespace // Namespace from the Pod's own metadata
+			if namespace == "" {
+				namespace = "default"
+			}
+		} else {
+			// Path B route: FromRawToObject failed. Input is not a standard K8s object YAML/JSON.
+			// Let's see if it's trying to be JSON for the Pod itself.
+			trimmedYamlData := bytes.TrimSpace(yamlData)
+			if (bytes.HasPrefix(trimmedYamlData, []byte("{")) && bytes.HasSuffix(trimmedYamlData, []byte("}"))) ||
+				(bytes.HasPrefix(trimmedYamlData, []byte("[")) && bytes.HasSuffix(trimmedYamlData, []byte("]"))) {
+				// It looks like JSON.
+				pathTaken = "Path B (Direct Fuzzed Data as JSON)"
+				rawBytes = trimmedYamlData // Use the trimmed version
+
+				if u := jsonToUnstructured(rawBytes, t); u != nil {
+					namespace = u.GetNamespace()
+				}
+				if namespace == "" {
+					namespace = "default"
+				}
+			} else {
+				// Input is not a K8s object and does not appear to be a JSON object/array. Skip.
+				return
+			}
+		}
+
+		if len(rawBytes) == 0 {
+		    return
+		}
+
+		admissionRequest := &kube.AdmissionRequest{
+			Object: runtime.RawExtension{
+				Raw: rawBytes,
+			},
+			Namespace: namespace,
+		}
+
+		got := currentWebhook.inject(&kube.AdmissionReview{ // Use currentWebhook
+			Request: admissionRequest,
+		}, "")
+
+		// If admission is denied (Allowed=false) and there's a descriptive status result,
+		// this is an intentional rejection by the webhook, not a test failure.
+		if !got.Allowed && got.Result != nil && got.Result.Message != "" {
+			// Standard HTTP status codes for "success but no action" or "accepted" might also be interesting,
+			// but for fuzzing, a denial with a message is a clear case to not treat as an unexpected error.
+			// A Result.Code that is not a success code (e.g., >= 400) also indicates intentional denial.
+			// For example, metav1.StatusFailure has Code 500 for StatusInternalServerError.
+			// A typical successful admission without patch has Allowed=true and Result.Code=200 (StatusOK) or 202 (StatusAccepted).
+			// If Result is present and Code is not a success code (e.g. <400), it's a denial.
+			if got.Result.Code != 0 && (got.Result.Code < 200 || got.Result.Code >= 300) {
+				return // Valid rejection
+			}
+		}
+
+		// If admission is allowed, but there's still a Result with a failure status,
+		// or if admission is denied without a clear reason, it might be an unexpected error.
+		if got.Result != nil && got.Result.Status == metav1.StatusFailure {
+			t.Errorf("Webhook injection failed (%s path) with status: %v, message: %s. Input to webhook.inject(): %s", pathTaken, got.Result.Status, got.Result.Message, string(rawBytes))
+			return
+		}
+
+		// If Allowed is false, but we didn't hit the "valid rejection" case above, it's an issue.
+		if !got.Allowed {
+			t.Errorf("Webhook injection denied (%s path) without a clear error status. Result: %v. Input to webhook.inject(): %s", pathTaken, got.Result, string(rawBytes))
+			return
+		}
+
+		if got.Patch != nil {
+			// In Path A, templateJSON (now rawBytes if Path A was taken and inputPod was successfully made) is the JSON form of inputPod.
+			// In Path B, rawBytes is yamlData. If it's a valid Pod JSON, applyJSONPatch might work.
+			// If rawBytes (from Path B) is not a valid Pod JSON, applyJSONPatch might fail (which is fine, its helper calls t.Fatalf).
+			// The target for applyJSONPatch should be a Pod.
+			targetPodForPatch := &corev1.Pod{}
+			if pathTaken == "Path A (YAML to Pod JSON)" {
+				// If Path A, rawBytes is already a marshaled Pod. We can try unmarshalling it back to a pod
+				// to have a valid target for applyJSONPatch, though applyJSONPatch itself might not need a pre-filled target if it creates anew.
+				// However, the existing applyJSONPatch helper takes `templateJSON` (which is `rawBytes` here) and `into metav1.Object`
+				// The `into` object is where the patched result is unmarshalled.
+				// Let's ensure `rawBytes` is the first argument to `applyJSONPatch`.
+			}
+			// applyJSONPatch from testdata/common/envoy/env.go calls t.Fatalf on error,
+			// so no explicit error check is needed here for its return value.
+			// The first argument to applyJSONPatch must be the original JSON that the patch applies to.
+			_ = applyJSONPatch(rawBytes, prettyJSON(got.Patch, t), targetPodForPatch)
+			// We don't need to validate the patchedPod further for fuzzing,
+			// the goal is to find panics or unexpected errors during injection/patching.
+		}
+	})
+}
+
+// mockNamespaceClient is a mock implementation of kclient.Client[*corev1.Namespace]
+type mockNamespaceClient struct{}
+
+// Get returns a dummy namespace or nil, depending on test needs.
+// For Namespace resources, the 'namespace' parameter to Get is ignored/empty.
+func (m *mockNamespaceClient) Get(name string, _ string) (*corev1.Namespace, error) {
+	// Return a minimal Namespace object.
+	return &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name,
+		},
+	}, nil
+}
+
+// List is not implemented for this mock.
+func (m *mockNamespaceClient) List(string, string) ([]*corev1.Namespace, error) {
+	return nil, fmt.Errorf("method List not implemented in mock")
+}
+
+// Create is not implemented for this mock.
+func (m *mockNamespaceClient) Create(ns *corev1.Namespace) (*corev1.Namespace, error) {
+	return ns, fmt.Errorf("method Create not implemented in mock")
+}
+
+// Update is not implemented for this mock.
+func (m *mockNamespaceClient) Update(ns *corev1.Namespace) (*corev1.Namespace, error) {
+	return ns, fmt.Errorf("method Update not implemented in mock")
+}
+
+// Delete is not implemented for this mock.
+func (m *mockNamespaceClient) Delete(name string, _ string) error {
+	return fmt.Errorf("method Delete not implemented in mock for %s", name)
+}
+
+// Patch is not implemented for this mock.
+func (m *mockNamespaceClient) Patch(name, _ string, _ types.PatchType, _ []byte, _ ...string) (*corev1.Namespace, error) {
+	return nil, fmt.Errorf("method Patch not implemented in mock for %s", name)
+}
+
+// HasSynced always returns true for the mock.
+func (m *mockNamespaceClient) HasSynced() bool {
+	return true
+}
+
+// AddEventHandler is a no-op for this mock.
+func (m *mockNamespaceClient) AddEventHandler(handler kclient.ResourceEventHandler[*corev1.Namespace]) {
+	// No-op for mock
+}
+
+// Start is a no-op for this mock.
+func (m *mockNamespaceClient) Start(stopCh <-chan struct{}) {
+	// No-op for mock
+}
+
+// WaitForCacheSync always returns true for this mock.
+func (m *mockNamespaceClient) WaitForCacheSync(stopCh <-chan struct{}) bool {
+	return true // Simulate cache is always synced for mock
+}
+
+// Stop is a no-op for this mock.
+func (m *mockNamespaceClient) Stop() {
+	// No-op for mock
+}
+
+// Ensure mockNamespaceClient implements the interface.
+var _ kclient.Client[*corev1.Namespace] = &mockNamespaceClient{}
+
 // TestInjection tests both the mutating webhook and kube-inject. It does this by sharing the same input and output
 // test files and running through the two different code paths.
 func BenchmarkInjection(b *testing.B) {
