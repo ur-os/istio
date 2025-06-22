@@ -946,6 +946,16 @@ func TestRunAndServe(t *testing.T) {
 	validReviewV1 := makeTestData(t, false, "v1")
 	skipReview := makeTestData(t, true, "v1beta1")
 
+	// For "mismatched admission review kind" test case
+	podForTest := corev1.Pod{
+		TypeMeta:   metav1.TypeMeta{Kind: "Pod", APIVersion: "v1"},
+		ObjectMeta: metav1.ObjectMeta{Name: "testpod"},
+	}
+	podBytes, err := json.Marshal(podForTest)
+	if err != nil {
+		t.Fatalf("failed to marshal pod for test: %v", err)
+	}
+
 	cases := []struct {
 		name           string
 		body           []byte
@@ -993,6 +1003,20 @@ func TestRunAndServe(t *testing.T) {
 			contentType:    "application/json",
 			wantAllowed:    false,
 			wantStatusCode: http.StatusBadRequest,
+		},
+		{
+			name:           "invalid admission review object",
+			body:           []byte("{}"),
+			contentType:    "application/json",
+			wantAllowed:    false,
+			wantStatusCode: http.StatusOK,
+		},
+		{
+			name:           "mismatched admission review kind",
+			body:           podBytes,
+			contentType:    "application/json",
+			wantAllowed:    false,
+			wantStatusCode: http.StatusOK,
 		},
 	}
 	mt := monitortest.New(t)
