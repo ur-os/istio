@@ -208,6 +208,99 @@ func TestAdmitPilot(t *testing.T) {
 	}
 }
 
+func FuzzAdmitPilot(f *testing.F) {
+	// Setup: Use a real *testing.T for setup functions that require it.
+	// We create a temporary one here. This t is not used for fuzzing iterations.
+	setupT := &testing.T{}
+	wh := createTestWebhook(setupT) // createTestWebhook expects testing.TB, so *testing.T or *testing.F works.
+
+	// Seed the fuzzer with existing test cases from TestAdmitPilot
+	// Re-define or access the 'cases' slice from TestAdmitPilot.
+	// For simplicity in this subtask, we'll redefine a minimal version
+	// of the cases structure and some sample data.
+	// In a real scenario, you'd ideally share the definition or copy it accurately.
+
+	// Accessing the original 'cases' might be complex if it's not directly accessible
+	// or if it relies on variables local to TestAdmitPilot.
+	// For this operation, let's assume we can redefine/copy the necessary parts
+	// of the 'cases' from TestAdmitPilot.
+
+	// Simplified re-definition of cases for seeding:
+	// (Ideally, this would directly use or adapt the 'cases' from TestAdmitPilot)
+	// We need to ensure makePilotConfig is accessible or its logic is replicated for seeding if used directly.
+	// For now, let's use placeholder raw data for seeding to keep the subtask focused on f.Add().
+	// The actual data should come from iterating TestAdmitPilot's cases.
+
+	// Start of seeding logic based on TestAdmitPilot's cases
+	// This part requires careful integration with how 'cases' is defined and populated in TestAdmitPilot.
+	// Let's assume 'valid', 'invalidConfig', 'extraKeyConfig' are byte slices available from makePilotConfig.
+	// If makePilotConfig cannot be called directly here (e.g. due to test setup complexities not passed to f),
+	// then the raw byte slices from TestAdmitPilot's setup would need to be added directly.
+
+	// Example of how to get data for seeding:
+	// validBytes := makePilotConfig(setupT, 0, true, false)
+	// invalidConfigBytes := makePilotConfig(setupT, 0, false, false)
+	// extraKeyConfigBytes := makePilotConfig(setupT, 0, true, true)
+
+	// Define a simplified structure for cases to iterate for f.Add
+	// This mimics the structure in TestAdmitPilot
+	seedCases := []struct {
+		rawBytes  []byte
+		operation kube.Operation
+	}{
+		{makePilotConfig(setupT, 0, true, false), kube.Create},
+		{makePilotConfig(setupT, 0, true, false), kube.Update},
+		{makePilotConfig(setupT, 0, true, false), kube.Delete}, // This case expects 'allowed: true' in TestAdmitPilot
+		{makePilotConfig(setupT, 0, false, false), kube.Create},
+		{append([]byte("---"), makePilotConfig(setupT, 0, true, false)...), kube.Create},
+		{makePilotConfig(setupT, 0, true, true), kube.Create},
+	}
+
+	for _, sc := range seedCases {
+		f.Add(sc.rawBytes, string(sc.operation))
+	}
+	// End of seeding logic
+
+	f.Fuzz(func(t *testing.T, rawData []byte, operationStr string) {
+		if wh == nil {
+			// This check might be redundant if createTestWebhook always succeeds or panics,
+			// but good for safety.
+			t.Skip("Webhook not initialized, skipping fuzz iteration.")
+			return
+		}
+
+		// Convert operation string to kube.Operation type
+		var currentOp kube.Operation
+		switch operationStr {
+		case string(kube.Create):
+			currentOp = kube.Create
+		case string(kube.Update):
+			currentOp = kube.Update
+		case string(kube.Delete):
+			currentOp = kube.Delete
+		case string(kube.Connect): // Assuming Connect is a valid operation to test
+			currentOp = kube.Connect
+		default:
+			// If the operation string is not recognized, skip this fuzz iteration.
+			// This is important because the AdmissionRequest.Operation has a defined set of valid values.
+			t.Skipf("Skipping fuzz iteration due to unrecognized operation: %s", operationStr)
+			return
+		}
+
+		request := &kube.AdmissionRequest{
+			Kind:      metav1.GroupVersionKind{Kind: collections.Mock.Kind()}, // As used in TestAdmitPilot
+			Object:    runtime.RawExtension{Raw: rawData},
+			Operation: currentOp,
+		}
+
+		// The main goal is to ensure validate does not panic.
+		// We are not checking the 'Allowed' status for arbitrary fuzzed inputs yet.
+		// That would require a more complex oracle or different fuzzing strategy.
+		// The fuzzer will report crashes/panics automatically.
+		_ = wh.validate(request) // Call the function under test.
+	})
+}
+
 func makeTestReview(t *testing.T, valid bool, apiVersion string) []byte {
 	t.Helper()
 	review := admissionv1.AdmissionReview{
