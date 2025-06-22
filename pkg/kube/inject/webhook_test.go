@@ -998,44 +998,53 @@ func TestRunAndServe(t *testing.T) {
 	mt := monitortest.New(t)
 	for i, c := range cases {
 		t.Run(fmt.Sprintf("[%d] %s", i, c.name), func(t *testing.T) {
-			req := httptest.NewRequest("POST", "http://sidecar-injector/inject", bytes.NewReader(c.body))
-			req.Header.Add("Content-Type", c.contentType)
-
-			w := httptest.NewRecorder()
-			wh.serveInject(w, req)
-			res := w.Result()
-
-			if res.StatusCode != c.wantStatusCode {
-				t.Fatalf("wrong status code: \ngot %v \nwant %v", res.StatusCode, c.wantStatusCode)
-			}
-
-			if res.StatusCode != http.StatusOK {
-				return
-			}
-
-			gotBody, err := io.ReadAll(res.Body)
-			if err != nil {
-				t.Fatalf("could not read body: %v", err)
-			}
-			var gotReview v1beta1.AdmissionReview
-			if err := json.Unmarshal(gotBody, &gotReview); err != nil {
-				t.Fatalf("could not decode response body: %v", err)
-			}
-			if gotReview.Response.Allowed != c.wantAllowed {
-				t.Fatalf("AdmissionReview.Response.Allowed is wrong : got %v want %v",
-					gotReview.Response.Allowed, c.wantAllowed)
-			}
-
-			var gotPatch bytes.Buffer
-			if len(gotReview.Response.Patch) > 0 {
-				if err := json.Compact(&gotPatch, gotReview.Response.Patch); err != nil {
-					t.Fatalf(err.Error())
-				}
-			}
+			doTestRunAndServeInternal(t, wh, c.body, c.contentType, c.wantAllowed, c.wantStatusCode, false)
 		})
 	}
 	// Now Validate that metrics are created.
 	testSideCarInjectorMetrics(mt)
+}
+
+func doTestRunAndServeInternal(t *testing.T, wh *Webhook, body []byte, contentType string, wantAllowed bool, wantStatusCode int, isFuzzing bool) {
+	req := httptest.NewRequest("POST", "http://sidecar-injector/inject", bytes.NewReader(body))
+	req.Header.Add("Content-Type", contentType)
+
+	w := httptest.NewRecorder()
+	wh.serveInject(w, req)
+	res := w.Result()
+
+	if !isFuzzing {
+		if res.StatusCode != wantStatusCode {
+			t.Fatalf("wrong status code: \ngot %v \nwant %v", res.StatusCode, wantStatusCode)
+		}
+	}
+
+	if res.StatusCode != http.StatusOK {
+		return
+	}
+
+	gotBody, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("could not read body: %v", err)
+	}
+	var gotReview v1beta1.AdmissionReview
+	if err := json.Unmarshal(gotBody, &gotReview); err != nil {
+		t.Fatalf("could not decode response body: %v", err)
+	}
+
+	if !isFuzzing {
+		if gotReview.Response.Allowed != wantAllowed {
+			t.Fatalf("AdmissionReview.Response.Allowed is wrong : got %v want %v",
+				gotReview.Response.Allowed, wantAllowed)
+		}
+	}
+
+	var gotPatch bytes.Buffer
+	if len(gotReview.Response.Patch) > 0 {
+		if err := json.Compact(&gotPatch, gotReview.Response.Patch); err != nil {
+			t.Fatalf(err.Error())
+		}
+	}
 }
 
 func testSideCarInjectorMetrics(mt *monitortest.MetricsTest) {
@@ -1390,4 +1399,26 @@ func defaultInstallPackageDir() string {
 		panic(err)
 	}
 	return filepath.Join(wd, "../../../manifests/")
+}
+
+func FuzzRunAndServe(f *testing.F) {
+	wh := createWebhook(f, minimalSidecarTemplate, 0)
+	stop := make(chan struct{})
+	defer func() { close(stop) }()
+	go wh.Run(stop)
+
+	validReview := makeTestData(f, false, "v1beta1")
+	f.Add(validReview, "application/json")
+	f.Add([]byte{}, "application/json")
+	f.Add([]byte("invalid json"), "application/json")
+	f.Add(validReview, "text/plain")
+	f.Add([]byte{0, 1, 2, 3, 4, 5}, "application/json")
+
+	f.Fuzz(func(t *testing.T, body []byte, contentType string) {
+		// For fuzzing, we are primarily looking for panics or unexpected successful responses with garbage.
+		// The specific wantAllowed and wantStatusCode are less critical here,
+		// as many fuzzed inputs will naturally lead to errors.
+		// Pass dummy values for them, and isFuzzing = true.
+		doTestRunAndServeInternal(t, wh, body, contentType, false, 0, true)
+	})
 }
