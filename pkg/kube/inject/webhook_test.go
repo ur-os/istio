@@ -994,11 +994,23 @@ func TestRunAndServe(t *testing.T) {
 			wantAllowed:    false,
 			wantStatusCode: http.StatusBadRequest,
 		},
+		{
+			name: "body read error",
+			body: nil, // This will be replaced with a custom io.Reader
+			contentType: "application/json",
+			wantAllowed: false,
+			wantStatusCode: http.StatusBadRequest,
+		},
 	}
 	mt := monitortest.New(t)
 	for i, c := range cases {
 		t.Run(fmt.Sprintf("[%d] %s", i, c.name), func(t *testing.T) {
-			req := httptest.NewRequest("POST", "http://sidecar-injector/inject", bytes.NewReader(c.body))
+			var req *http.Request
+			if c.name == "body read error" {
+				req = httptest.NewRequest("POST", "http://sidecar-injector/inject", &errorReader{})
+			} else {
+				req = httptest.NewRequest("POST", "http://sidecar-injector/inject", bytes.NewReader(c.body))
+			}
 			req.Header.Add("Content-Type", c.contentType)
 
 			w := httptest.NewRecorder()
@@ -1036,6 +1048,12 @@ func TestRunAndServe(t *testing.T) {
 	}
 	// Now Validate that metrics are created.
 	testSideCarInjectorMetrics(mt)
+}
+
+type errorReader struct{}
+
+func (er *errorReader) Read(p []byte) (n int, err error) {
+	return 0, fmt.Errorf("simulated read error")
 }
 
 func testSideCarInjectorMetrics(mt *monitortest.MetricsTest) {
